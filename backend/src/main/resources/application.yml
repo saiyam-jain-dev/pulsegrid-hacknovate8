@@ -1,0 +1,33 @@
+spring:
+  application:
+    name: pulsegrid-backend
+  datasource:
+    url: jdbc:h2:mem:pulsegrid;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+pulsegrid:
+  jwt:
+    secret: ${JWT_SECRET:pulsegrid-dev-local-secret-key-minimum-32-characters-long}
+    expiration-ms: 86400000
+  ai-worker:
+    url: ${AI_WORKER_URL:http://localhost:8001}
+
+---
+spring:
+  config:
+    activate:
+      on-profile: docker
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:postgres}:5432/${POSTGRES_DB:pulsegrid}
+    driver-class-name: org.postgresql.Driver
+    username: ${POSTGRES_USER:pulsegrid}
+    password: ${POSTGRES_PASSWORD:pulsegrid_local_pass}
