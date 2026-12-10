@@ -85,5 +85,12 @@ cd frontend && npm run build
 
 ---
 
+## Team Baki Contributors
+- **Saiyam Jain** (`saiyam-jain-dev`) — Team Lead, Java Backend & GenAI Architecture
+- **Pallavi Singh** (`plvi-singh`) — Frontend & UI/UX (Next.js, Tailwind CSS, Offline PWA Sync)
+- **Samyak Jain** — AI Worker, FastAPI, QA & CI/CD
+
+---
+
 ## License
 MIT
