@@ -108,20 +108,47 @@ public class SopRagService {
         }
     }
 
+    private static final Set<String> STOPWORDS = Set.of(
+        "the", "and", "for", "with", "that", "this", "what", "when", "how", "who",
+        "which", "are", "was", "were", "from", "into", "should", "does", "can", "could",
+        "would", "have", "has", "need", "give", "use", "about", "please"
+    );
+
+    private static final Map<String, String> SYNONYMS = Map.ofEntries(
+        Map.entry("hypoxia", "oxygen"),
+        Map.entry("spo2", "oxygen"),
+        Map.entry("respiratory", "breathing"),
+        Map.entry("breathless", "breathing"),
+        Map.entry("breathlessness", "breathing"),
+        Map.entry("cardiac", "heart"),
+        Map.entry("myocardial", "heart"),
+        Map.entry("diabetic", "insulin"),
+        Map.entry("diabetes", "insulin"),
+        Map.entry("glucose", "insulin"),
+        Map.entry("ketoacidosis", "insulin"),
+        Map.entry("diarrhea", "dehydration"),
+        Map.entry("ors", "rehydration"),
+        Map.entry("burns", "burn"),
+        Map.entry("thermal", "burn"),
+        Map.entry("hemorrhage", "bleeding")
+    );
+
     private SopQueryResponse localGroundedQuery(String question, int topK) {
         Set<String> qTokens = tokenize(question);
         List<Citation> hits = new ArrayList<>();
 
-        for (SopDocument doc : sopRepository.findAll()) {
-            String[] sentences = doc.getContent().split("(?<=[.!?])\\s+");
-            for (int idx = 0; idx < sentences.length; idx++) {
-                String sentence = sentences[idx].trim();
-                if (sentence.isEmpty()) continue;
-                Set<String> sTokens = tokenize(sentence);
-                long overlap = qTokens.stream().filter(sTokens::contains).count();
-                double score = qTokens.isEmpty() ? 0.0 : (double) overlap / qTokens.size();
-                if (score >= 0.2) {
-                    hits.add(new Citation(doc.getDocKey(), doc.getTitle(), idx, Math.round(score * 1000.0) / 1000.0, sentence));
+        if (!qTokens.isEmpty()) {
+            for (SopDocument doc : sopRepository.findAll()) {
+                String[] sentences = doc.getContent().split("(?<=[.!?])\\s+");
+                for (int idx = 0; idx < sentences.length; idx++) {
+                    String sentence = sentences[idx].trim();
+                    if (sentence.isEmpty()) continue;
+                    Set<String> sTokens = tokenize(doc.getTitle() + " " + sentence);
+                    long overlap = qTokens.stream().filter(sTokens::contains).count();
+                    double score = (double) overlap / qTokens.size();
+                    if (score >= 0.2) {
+                        hits.add(new Citation(doc.getDocKey(), doc.getTitle(), idx, Math.round(score * 1000.0) / 1000.0, sentence));
+                    }
                 }
             }
         }
@@ -132,18 +159,34 @@ public class SopRagService {
             return new SopQueryResponse(
                 "No matching protocol found in uploaded documents.",
                 List.of(),
-                new StructuredTriage("UNKNOWN", "general_medical_kit", false, 0),
+                new StructuredTriage("UNKNOWN", "none", false, 0),
                 "local-edge-fallback"
             );
         }
 
         Citation best = top.get(0);
-        String combined = (question + " " + top.stream().map(Citation::excerpt).collect(Collectors.joining(" "))).toLowerCase();
-        String severity = combined.contains("critical") || combined.contains("oxygen") || combined.contains("spo2")
+        String combined = (question + " " + best.excerpt()).toLowerCase();
+        String severity = (combined.contains("critical") || combined.contains("oxygen") || combined.contains("spo2")
+            || combined.contains("hypoxia") || combined.contains("cardiac") || combined.contains("bleeding"))
             ? "CRITICAL"
-            : (combined.contains("high") || combined.contains("insulin") ? "HIGH" : "MEDIUM");
-        String item = combined.contains("oxygen") ? "oxygen_cylinders"
-            : (combined.contains("insulin") ? "insulin_vials" : "general_medical_kit");
+            : ((combined.contains("high") || combined.contains("insulin") || combined.contains("dehydration") || combined.contains("diarrhea"))
+                ? "HIGH"
+                : "MEDIUM");
+
+        String item = "general_medical_kit";
+        if (combined.contains("oxygen") || combined.contains("spo2") || combined.contains("hypoxia")) {
+            item = "oxygen_cylinders";
+        } else if (combined.contains("insulin") || combined.contains("diabetic") || combined.contains("glucose")) {
+            item = "insulin_vials";
+        } else if (combined.contains("oral_rehydration_salts") || combined.contains("rehydration") || combined.contains("diarrhea") || combined.contains("ors")) {
+            item = "oral_rehydration_salts";
+        } else if (combined.contains("sterile_dressings") || combined.contains("burn")) {
+            item = "sterile_dressings";
+        } else if (combined.contains("blood") || combined.contains("hemorrhage")) {
+            item = "blood_units";
+        } else if (combined.contains("antibiotic")) {
+            item = "antibiotics";
+        }
 
         return new SopQueryResponse(
             "Based on " + best.documentTitle() + " (chunk #" + best.chunkIndex() + "): " + best.excerpt(),
@@ -155,7 +198,8 @@ public class SopRagService {
 
     private static Set<String> tokenize(String text) {
         return Arrays.stream(text.toLowerCase().split("[^a-z0-9]+"))
-            .filter(t -> t.length() >= 3)
+            .filter(t -> t.length() >= 3 && !STOPWORDS.contains(t))
+            .map(t -> SYNONYMS.getOrDefault(t, t))
             .collect(Collectors.toSet());
     }
 }

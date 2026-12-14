@@ -80,18 +80,31 @@ export default function HomePage() {
 
   const isEffectiveOnline = browserOnline && !simulatedOffline;
 
-  const refreshData = useCallback(async (token: string) => {
+  const refreshCases = useCallback(async (token: string) => {
     try {
-      const [triageList, hubList] = await Promise.all([
-        apiFetch<TriageCase[]>(ENDPOINTS.TRIAGE, {}, token),
-        apiFetch<HubMatch[]>(ENDPOINTS.HUBS_MATCH(neededItem, location, quantity), {}, token),
-      ]);
+      const triageList = await apiFetch<TriageCase[]>(ENDPOINTS.TRIAGE, {}, token);
       setCases(triageList);
-      setHubMatches(hubList);
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : "Failed to load dashboard");
+      setStatusMsg(err instanceof Error ? err.message : "Failed to load triage cases");
     }
-  }, [neededItem, location, quantity]);
+  }, []);
+
+  const refreshHubMatches = useCallback(
+    async (token: string, item: string, city: string, qty: number) => {
+      if (!item.trim()) return;
+      try {
+        const hubList = await apiFetch<HubMatch[]>(
+          ENDPOINTS.HUBS_MATCH(item, city, Math.max(1, qty)),
+          {},
+          token
+        );
+        setHubMatches(hubList);
+      } catch (err) {
+        setStatusMsg(err instanceof Error ? err.message : "Failed to load hub matches");
+      }
+    },
+    []
+  );
 
   const flushOfflineQueue = useCallback(async () => {
     if (!auth || !isEffectiveOnline) return;
@@ -114,9 +127,9 @@ export default function HomePage() {
     }
     if (synced > 0) {
       setStatusMsg(`Synced ${synced} offline triage item(s) idempotently.`);
-      refreshData(auth.token);
+      refreshCases(auth.token);
     }
-  }, [auth, isEffectiveOnline, refreshData]);
+  }, [auth, isEffectiveOnline, refreshCases]);
 
   useEffect(() => {
     setBrowserOnline(typeof navigator !== "undefined" ? navigator.onLine : true);
@@ -134,9 +147,17 @@ export default function HomePage() {
   useEffect(() => {
     if (auth && isEffectiveOnline) {
       flushOfflineQueue();
-      refreshData(auth.token);
+      refreshCases(auth.token);
     }
-  }, [auth, isEffectiveOnline, flushOfflineQueue, refreshData]);
+  }, [auth, isEffectiveOnline, flushOfflineQueue, refreshCases]);
+
+  useEffect(() => {
+    if (!auth || !isEffectiveOnline) return;
+    const timer = setTimeout(() => {
+      refreshHubMatches(auth.token, neededItem, location, quantity);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [auth, isEffectiveOnline, neededItem, location, quantity, refreshHubMatches]);
 
   async function handleLogin(e: React.FormEvent, overrideEmail?: string) {
     e.preventDefault();
@@ -181,7 +202,8 @@ export default function HomePage() {
       setStatusMsg("Triage logged and matched against nearby relief hubs.");
       setPatientName("");
       setSymptoms("");
-      refreshData(auth.token);
+      refreshCases(auth.token);
+      refreshHubMatches(auth.token, neededItem, location, quantity);
     } catch {
       setQueue(enqueueOfflineTriage(payload));
       setStatusMsg("Backend unreachable: saved locally for automatic retry.");
@@ -196,7 +218,7 @@ export default function HomePage() {
         { method: "PATCH", body: JSON.stringify({ status: nextStatus }) },
         auth.token
       );
-      refreshData(auth.token);
+      refreshCases(auth.token);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Action restricted to REVIEWER or ADMIN");
     }
@@ -409,6 +431,15 @@ export default function HomePage() {
                         className="mt-2 rounded bg-zinc-900 px-2.5 py-1 text-xs font-semibold text-white"
                       >
                         Approve & Dispatch
+                      </button>
+                    )}
+                    {auth.role !== "RESPONDER" && c.status === "DISPATCHED" && (
+                      <button
+                        type="button"
+                        onClick={() => handleStatusChange(c.id, "RESOLVED")}
+                        className="mt-2 rounded bg-teal-800 px-2.5 py-1 text-xs font-semibold text-white"
+                      >
+                        Mark Resolved
                       </button>
                     )}
                   </div>

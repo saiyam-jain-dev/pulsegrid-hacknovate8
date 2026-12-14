@@ -121,4 +121,66 @@ class PulsegridApiIntegrationTest {
             .andExpect(jsonPath("$.structuredTriage.grounded").value(true))
             .andExpect(jsonPath("$.structuredTriage.recommendedSeverity").value("CRITICAL"));
     }
+
+    @Test
+    void authValidationAndHubRbacAreEnforced() throws Exception {
+        // Invalid credentials return 401
+        mockMvc.perform(post("/api/auth/login")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"email\": \"responder@pulsegrid.org\", \"password\": \"wrong-pass\"}"))
+            .andExpect(status().isUnauthorized());
+
+        // Public register issues RESPONDER token and rejects duplicate email with 409
+        String uniqueEmail = "field-" + System.nanoTime() + "@pulsegrid.org";
+        String regBody = objectMapper.writeValueAsString(java.util.Map.of(
+            "name", "Field Volunteer",
+            "email", uniqueEmail,
+            "password", "Secure@123"
+        ));
+        MvcResult regRes = mockMvc.perform(post("/api/auth/register")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(regBody))
+            .andExpect(status().isCreated())
+            .andExpect(jsonPath("$.role").value("RESPONDER"))
+            .andReturn();
+        String volunteerToken = objectMapper.readTree(regRes.getResponse().getContentAsString()).get("token").asText();
+
+        mockMvc.perform(post("/api/auth/register")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(regBody))
+            .andExpect(status().isConflict());
+
+        // Invalid triage payload returns 400 with field error details
+        mockMvc.perform(post("/api/triage")
+                .header("Authorization", "Bearer " + volunteerToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"clientEventId\": \"\", \"patientName\": \"Test\"}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.error").value("Validation failed"));
+
+        // RESPONDER cannot create/update hubs -> 403; REVIEWER succeeds -> 201
+        String hubPayload = """
+            {
+              "name": "East Delhi Relief Post",
+              "city": "Delhi",
+              "itemName": "oral_rehydration_salts",
+              "availableQty": 50,
+              "distanceKm": 3.4,
+              "contactPhone": "+91-9811009999"
+            }
+            """;
+        mockMvc.perform(post("/api/hubs")
+                .header("Authorization", "Bearer " + volunteerToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(hubPayload))
+            .andExpect(status().isForbidden());
+
+        String reviewerToken = loginAndGetToken("reviewer@pulsegrid.org", "Pulse@123");
+        mockMvc.perform(post("/api/hubs")
+                .header("Authorization", "Bearer " + reviewerToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(hubPayload))
+            .andExpect(status().isCreated())
+            .andExpect(jsonPath("$.itemName").value("oral_rehydration_salts"));
+    }
 }

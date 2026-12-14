@@ -113,8 +113,11 @@ async def ingest_pdf(
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
-    reader = PdfReader(io.BytesIO(raw))
-    extracted = "\n".join((page.extract_text() or "") for page in reader.pages).strip()
+    try:
+        reader = PdfReader(io.BytesIO(raw))
+        extracted = "\n".join((page.extract_text() or "") for page in reader.pages).strip()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid or unreadable PDF file") from exc
     if not extracted:
         raise HTTPException(status_code=400, detail="No readable text found in PDF")
     doc_id = f"sop-{uuid.uuid4().hex[:8]}"
@@ -123,7 +126,8 @@ async def ingest_pdf(
 
 @app.post("/query")
 def query_sops(req: QueryRequest) -> dict:
-    if not CHUNKS:
+    q_tokens = set(normalize_tokens(req.question))
+    if not CHUNKS or not q_tokens:
         return {
             "answer": "No matching protocol found in uploaded documents.",
             "citations": [],
@@ -131,14 +135,13 @@ def query_sops(req: QueryRequest) -> dict:
         }
 
     q_vec = embed_text(req.question)
-    q_tokens = set(normalize_tokens(req.question))
 
     scored: list[tuple[float, StoredChunk]] = []
     for chunk in CHUNKS:
         vec_score = cosine_similarity(q_vec, chunk.embedding)
-        c_tokens = set(normalize_tokens(chunk.content))
-        overlap = len(q_tokens & c_tokens) / max(len(q_tokens), 1)
-        combined_score = 0.65 * vec_score + 0.35 * overlap
+        c_tokens = set(normalize_tokens(f"{chunk.document_title} {chunk.content}"))
+        overlap = len(q_tokens & c_tokens) / len(q_tokens)
+        combined_score = 0.60 * vec_score + 0.40 * overlap
         scored.append((combined_score, chunk))
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
