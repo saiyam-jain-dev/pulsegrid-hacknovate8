@@ -1,88 +1,53 @@
 # PulseGrid
 
-Offline-first crisis triage, medical SOP search, and relief supply coordination built by Team Baki (Saiyam Jain, Pallavi Singh, and Samyak Jain) for Hacknovate 8.0 (Software, Open Innovation).
+A field desk can record a supply request while the connection is down. The reviewer sees it after the browser reconnects. Team Baki built this prototype for Hacknovate 8.0, Software, Open Innovation.
 
-## What it solves
+Use fictional cases only. The sample procedures are training data. The browser stores pending records as plain text, and the demo includes shared accounts. Keep the services on a trusted development machine.
 
-Field clinics and emergency responders run into three practical failures when connectivity drops: browser portals stall without mobile data, clinical protocols sit buried inside long PDF manuals, and supply stock is tracked in scattered spreadsheets. PulseGrid keeps triage intake working locally in the browser, syncs records idempotently once a connection returns, searches indexed SOPs with chunk-level citations, and matches supply requests to the nearest stocked hubs.
+## Try an outage
 
-It runs either as a Docker Compose stack or directly on a single laptop with zero external API keys.
+1. Start the services below. Sign in as **Demo Responder** and keep the tab open. Select **Simulate outage** or disable the network in browser developer tools.
+2. Enter a case ID and field notes. Ask for five units of the default item in Delhi. Save and check the pending list.
+3. Restore connectivity. The server acknowledges the original event ID. If the service is still unreachable, the record stays in the queue. Select **Retry sync** when it returns.
+4. Sign out and choose **Demo Reviewer**. A hub 4.2 km away has 18 units. It ranks ahead of the closer hub with only three. Look up the sample procedure and mark the case dispatched, then resolved. These actions change case status only.
 
-## Stack and repository layout
+![A request saved during an outage](docs/images/offline.png)
 
-The web client in `frontend/` uses Next.js 15, React 19, TypeScript, and Tailwind CSS, backed by a `localStorage` queue for offline triage capture.
+## Start locally
 
-The core API in `backend/` runs on Java 21 and Spring Boot 4.2.0 with Spring Security (stateless HS256 JWT and role-based access control), Spring Data JPA, and Flyway migrations. In default local mode it starts with an embedded H2 database in PostgreSQL compatibility mode; under the `docker` profile it connects to PostgreSQL 16.
+In separate terminals from the repository root, use Python 3.13, Java 21 and Node.js 22.18 or newer.
 
-The document worker in `ai-worker/` uses Python 3.13 and FastAPI. It extracts text from PDFs with `pypdf`, splits text on sentence boundaries, builds 256-dimensional token and trigram vectors, and returns ranked citations alongside deterministic structured triage extraction. If the FastAPI worker is unreachable, the Java backend falls back to an in-process sentence scorer over persisted SOP records.
-
-Docker Compose (`docker-compose.yml`) also provisions PostgreSQL 16 (`pgvector`), Redis 7, and Apache Kafka 3.9 alongside the three application services.
-
-For planning and architecture notes, see [the SDLC plan](docs/01-SDLC-PLAN.md) and [the system design document](docs/02-SYSTEM-DESIGN.md).
-
-## Running locally without Docker
-
-Start the Python document worker:
-
-```bash
+```sh
 cd ai-worker
-pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8001
+python -m pip install -r requirements.txt
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
 
-Start the Java backend:
-
-```bash
+```sh
 cd backend
-./mvnw spring-boot:run   # On Windows PowerShell: .\mvnw.cmd spring-boot:run
+./mvnw spring-boot:run
 ```
 
-The API listens on `http://localhost:8080`.
+In Windows PowerShell use `.\mvnw.cmd spring-boot:run`. The API defaults to port 8080. H2 resets when the API restarts. The document worker holds its search index in memory. If the worker is offline the API can search stored sentences and labels the result as a fallback.
 
-Start the Next.js frontend:
-
-```bash
+```sh
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-Open `http://localhost:3000`.
+Open http://localhost:3000. If that port is occupied, use `npx next dev -p 3105`. Set `NEXT_PUBLIC_API_URL` before starting the frontend to use a different API address.
 
-### Seeded demo accounts (`dev` startup)
+## Storage and access
 
-On an empty database, `DataSeeder` creates three test accounts with password `Pulse@123`:
+A responder sees their own submitted cases. Reviewers and administrators see the shared queue. The API accepts an exact repeat of a request and rejects the same ID with different data or a different user. A queue created by an older build without an account stays untouched. Never clear site storage before pending items have synced.
 
-- `responder@pulsegrid.org` (`RESPONDER`)
-- `reviewer@pulsegrid.org` (`REVIEWER`)
-- `admin@pulsegrid.org` (`ADMIN`)
+The optional Compose setup has a PostgreSQL profile. Redis and Kafka are provisioned separately. The demo sends requests over HTTP and ranks passages in memory. It has no offline page reload, stock reservation or clinical validation.
 
-## Running with Docker Compose
+## Checks
 
-```bash
-cp .env.example .env
-docker compose up --build
-```
+Run `python -m pytest -q` in ai-worker, `./mvnw test` in backend and `npm test`, `npm run typecheck` and `npm run build` in frontend.
 
-## Running tests and builds
+Saiyam Jain worked on the API and retrieval design, Pallavi Singh on the web interface and offline queue, and Samyak Jain on the worker and tests.
 
-```bash
-# Java backend (JUnit 5 + Mockito + SpringBootTest)
-cd backend && ./mvnw test
-
-# Python worker (pytest + FastAPI TestClient)
-cd ai-worker && python -m pytest -v
-
-# Frontend type-check and production build
-cd frontend && npm run typecheck && npm run build
-```
-
-## Team Baki contributors
-
-- Saiyam Jain (`saiyam-jain-dev`): Team Lead, Java backend, and RAG architecture
-- Pallavi Singh (`plvi-singh`): Frontend UI/UX, Next.js, Tailwind CSS, and offline queue sync
-- Samyak Jain: FastAPI worker, testing, and CI/CD
-
-## License
-
-MIT
+[MIT license](LICENSE)

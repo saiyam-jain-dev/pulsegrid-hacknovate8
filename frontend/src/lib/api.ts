@@ -13,6 +13,12 @@ export const ENDPOINTS = {
   HEALTH: `${BASE_URL}/api/health`,
 };
 
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
 export async function apiFetch<T>(url: string, options: RequestInit = {}, token?: string | null): Promise<T> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -22,10 +28,11 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}, token?
     headers["Authorization"] = `Bearer ${token}`;
   }
 
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(url, { signal: AbortSignal.timeout(10000), ...options, headers });
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(errText || `Request failed with ${res.status}`);
+    const data = await res.json().catch(() => null);
+    const message = res.status === 401 ? "Please sign in again." : data?.error || "Request failed (" + res.status + ")";
+    throw new ApiError(res.status, message);
   }
   return (await res.json()) as T;
 }

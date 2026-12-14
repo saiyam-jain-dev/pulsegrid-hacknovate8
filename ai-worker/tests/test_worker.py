@@ -132,3 +132,9 @@ def test_ingest_pdf_rejects_empty_and_corrupt_files():
         files={"file": ("bad.pdf", b"not-a-pdf", "application/pdf")},
     )
     assert corrupt_res.status_code == 400
+
+
+def test_oversized_pdf_rejected_before_parsing():
+    res = client.post("/ingest-pdf", data={"title": "Large file"},
+                      files={"file": ("large.pdf", b"0" * (5 * 1024 * 1024 + 1), "application/pdf")})
+    assert res.status_code == 413

@@ -40,16 +40,8 @@ def _seed_default_sop() -> None:
     """Seed one emergency triage SOP so out-of-the-box demos work immediately."""
     if DOCUMENTS:
         return
-    default_text = (
-        "Respiratory Emergency Triage SOP: If patient SpO2 falls below 90 percent or severe "
-        "breathlessness is observed, classify severity as CRITICAL and administer supplemental "
-        "oxygen immediately. Request oxygen_cylinders from the nearest stocked hub. "
-        "Diabetic Emergency SOP: For conscious diabetic patients with high blood glucose or ketoacidosis "
-        "symptoms, mark severity as HIGH and dispatch insulin_vials with hydration fluids. "
-        "Pediatric Dehydration SOP: For acute watery diarrhea in children, classify as HIGH priority "
-        "and administer oral_rehydration_salts immediately."
-    )
-    _index_document("sop-default-01", "Emergency Clinical Triage SOP v1", "CLINICAL_SOP", default_text)
+    default_text = "Training exercise only. The sample drill labels a respiratory case with SpO2 below 90 percent as CRITICAL and records a request for oxygen_cylinders. The reviewer checks stock before marking the simulated dispatch. In the diabetes drill the insulin_vials request has HIGH priority. The pediatric drill files acute watery diarrhea in children under dehydration and uses the HIGH priority sample request for oral_rehydration_salts."
+    _index_document("sop-default-01", "Supply drill handbook v1", "CLINICAL_SOP", default_text)
 
 
 def _index_document(doc_id: str, title: str, category: str, content: str) -> dict:
@@ -110,7 +102,10 @@ async def ingest_pdf(
     category: str = Form("CLINICAL_SOP"),
     file: UploadFile = File(...),
 ) -> dict:
-    raw = await file.read()
+    max_bytes = 5 * 1024 * 1024
+    raw = await file.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise HTTPException(status_code=413, detail="PDF exceeds 5 MiB")
     if not raw:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
     try:
@@ -141,6 +136,8 @@ def query_sops(req: QueryRequest) -> dict:
         vec_score = cosine_similarity(q_vec, chunk.embedding)
         c_tokens = set(normalize_tokens(f"{chunk.document_title} {chunk.content}"))
         overlap = len(q_tokens & c_tokens) / len(q_tokens)
+        if not ((q_tokens & c_tokens) - {"critical", "high", "low", "medium", "urgent"}):
+            continue
         combined_score = 0.60 * vec_score + 0.40 * overlap
         scored.append((combined_score, chunk))
 

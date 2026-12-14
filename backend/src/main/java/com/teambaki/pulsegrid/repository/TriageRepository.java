@@ -20,11 +20,13 @@ public interface TriageRepository extends JpaRepository<TriageCase, Long> {
         SELECT t FROM TriageCase t
         LEFT JOIN FETCH t.createdBy
         WHERE (:status IS NULL OR t.status = :status)
+          AND (:owner IS NULL OR t.createdBy.email = :owner)
           AND (:severity IS NULL OR t.severity = :severity)
         ORDER BY t.createdAt DESC
     """)
     List<TriageCase> findAllFiltered(
         @Param("status") TriageStatus status,
-        @Param("severity") Severity severity
+        @Param("severity") Severity severity,
+        @Param("owner") String owner
     );
 }

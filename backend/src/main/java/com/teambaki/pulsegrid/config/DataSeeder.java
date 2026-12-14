@@ -41,18 +41,18 @@ public class DataSeeder implements CommandLineRunner {
         }
 
         if (hubRepository.count() == 0) {
-            hubRepository.save(new ReliefHub("Noida Sector 62 Relief Hub", "Delhi", "oxygen_cylinders", 18, 4.2, "+91-9811001101"));
-            hubRepository.save(new ReliefHub("AIIMS Trauma Reserve", "Delhi", "oxygen_cylinders", 3, 2.1, "+91-9811001102"));
-            hubRepository.save(new ReliefHub("Ghaziabad Medical Depot", "Delhi", "oxygen_cylinders", 12, 8.5, "+91-9811001103"));
-            hubRepository.save(new ReliefHub("Safdarjung Cold Chain", "Delhi", "insulin_vials", 40, 5.4, "+91-9811001104"));
+            hubRepository.save(new ReliefHub("Noida Sector 62 Relief Hub", "Delhi", "oxygen_cylinders", 18, 4.2, "demo only"));
+            hubRepository.save(new ReliefHub("South Delhi reserve", "Delhi", "oxygen_cylinders", 3, 2.1, "demo only"));
+            hubRepository.save(new ReliefHub("Ghaziabad Medical Depot", "Delhi", "oxygen_cylinders", 12, 8.5, "demo only"));
+            hubRepository.save(new ReliefHub("Central cold store", "Delhi", "insulin_vials", 40, 5.4, "demo only"));
         }
 
         if (sopRepository.count() == 0) {
             sopRepository.save(new SopDocument(
                 "sop-default-01",
-                "Emergency Clinical Triage SOP v1",
+                "Supply drill handbook v1",
                 "CLINICAL_SOP",
-                "Respiratory Emergency Triage SOP: If patient SpO2 falls below 90 percent or severe breathlessness is observed, classify severity as CRITICAL and administer supplemental oxygen immediately using oxygen_cylinders. Diabetic Emergency SOP: For conscious diabetic patients with high blood glucose or ketoacidosis symptoms, mark severity as HIGH and dispatch insulin_vials.",
+                "Training exercise only. The sample drill labels a respiratory case with SpO2 below 90 percent as CRITICAL and records a request for oxygen_cylinders. The reviewer checks stock before marking the simulated dispatch. In the diabetes drill the insulin_vials request has HIGH priority. The pediatric drill files acute watery diarrhea in children under dehydration and uses the HIGH priority sample request for oral_rehydration_salts.",
                 2,
                 "READY"
             ));

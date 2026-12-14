@@ -27,9 +27,12 @@ public class TriageController {
     @GetMapping
     public ResponseEntity<List<TriageResponse>> list(
         @RequestParam(required = false) TriageStatus status,
-        @RequestParam(required = false) Severity severity
+        @RequestParam(required = false) Severity severity,
+        Authentication auth
     ) {
-        return ResponseEntity.ok(triageService.listCases(status, severity));
+        boolean fullQueue = auth.getAuthorities().stream().anyMatch(a ->
+            a.getAuthority().equals("ROLE_REVIEWER") || a.getAuthority().equals("ROLE_ADMIN"));
+        return ResponseEntity.ok(triageService.listCases(status, severity, fullQueue ? null : auth.getName()));
     }
 
     @PostMapping

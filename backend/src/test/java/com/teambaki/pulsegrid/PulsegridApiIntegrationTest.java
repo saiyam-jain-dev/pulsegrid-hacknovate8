@@ -87,6 +87,21 @@ class PulsegridApiIntegrationTest {
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.idempotentReplay").value(true));
 
+        for (String token : new String[]{reviewerToken, responderToken}) {
+            mockMvc.perform(post("/api/triage")
+                    .header("Authorization", "Bearer " + token)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(token.equals(responderToken) ? payload.replace("Delhi", "Noida") : payload))
+                .andExpect(status().isConflict());
+        }
+        mockMvc.perform(patch("/api/triage/" + caseId + "/status")
+                .header("Authorization", "Bearer " + reviewerToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"status\":\"RESOLVED\"}"))
+            .andExpect(status().isConflict());
+        mockMvc.perform(get("/api/triage").header("Authorization", "Bearer " + reviewerToken))
+            .andExpect(status().isOk()).andExpect(jsonPath("$[0].id").exists());
+
         // RESPONDER cannot approve/dispatch -> 403 Forbidden
         mockMvc.perform(patch("/api/triage/" + caseId + "/status")
                 .header("Authorization", "Bearer " + responderToken)

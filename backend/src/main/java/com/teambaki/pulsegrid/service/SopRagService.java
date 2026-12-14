@@ -7,6 +7,9 @@ import com.teambaki.pulsegrid.dto.SopDtos.SopQueryResponse;
 import com.teambaki.pulsegrid.dto.SopDtos.StructuredTriage;
 import com.teambaki.pulsegrid.entity.SopDocument;
 import com.teambaki.pulsegrid.repository.SopDocumentRepository;
+import java.net.http.HttpClient;
+import java.time.Duration;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -40,7 +43,14 @@ public class SopRagService {
         @Value("${pulsegrid.ai-worker.url:http://localhost:8001}") String aiWorkerUrl
     ) {
         this.sopRepository = sopRepository;
-        this.restClient = RestClient.builder().baseUrl(aiWorkerUrl).build();
+        // Uvicorn expects HTTP/1.1. An h2c upgrade can leave the first POST without its body.
+        HttpClient client = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(2))
+            .build();
+        JdkClientHttpRequestFactory requests = new JdkClientHttpRequestFactory(client);
+        requests.setReadTimeout(Duration.ofSeconds(5));
+        this.restClient = RestClient.builder().requestFactory(requests).baseUrl(aiWorkerUrl).build();
     }
 
     @Transactional(readOnly = true)
@@ -146,7 +156,9 @@ public class SopRagService {
                     Set<String> sTokens = tokenize(doc.getTitle() + " " + sentence);
                     long overlap = qTokens.stream().filter(sTokens::contains).count();
                     double score = (double) overlap / qTokens.size();
-                    if (score >= 0.2) {
+                    boolean hasSubject = qTokens.stream().filter(sTokens::contains)
+                        .anyMatch(term -> !Set.of("critical", "high", "low", "medium", "urgent").contains(term));
+                    if (hasSubject && score >= 0.2) {
                         hits.add(new Citation(doc.getDocKey(), doc.getTitle(), idx, Math.round(score * 1000.0) / 1000.0, sentence));
                     }
                 }

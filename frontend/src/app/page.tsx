@@ -1,8 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { apiFetch, ENDPOINTS } from "@/lib/api";
-import { clearSyncedItem, enqueueOfflineTriage, loadOfflineQueue, TriagePayload } from "@/lib/offlineQueue";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError, apiFetch, ENDPOINTS } from "@/lib/api";
+import { hasUnassignedRecords, clearSyncedItem, enqueueOfflineTriage, loadOfflineQueue, TriagePayload } from "@/lib/offlineQueue";
 
 interface AuthState {
   token: string;
@@ -66,6 +66,11 @@ export default function HomePage() {
   const [hubMatches, setHubMatches] = useState<HubMatch[]>([]);
   const [statusMsg, setStatusMsg] = useState("");
 
+  const syncing = useRef(false);
+  const session = useRef<AuthState | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [legacy, setLegacy] = useState(false);
+
   // Triage form
   const [patientName, setPatientName] = useState("");
   const [symptoms, setSymptoms] = useState("");
@@ -75,7 +80,7 @@ export default function HomePage() {
   const [location, setLocation] = useState("Delhi");
 
   // SOP RAG query
-  const [question, setQuestion] = useState("What should we do when SpO2 is below 90 percent?");
+  const [question, setQuestion] = useState("What does the respiratory drill say about oxygen stock?");
   const [ragResult, setRagResult] = useState<SopQueryResponse | null>(null);
 
   const isEffectiveOnline = browserOnline && !simulatedOffline;
@@ -83,7 +88,7 @@ export default function HomePage() {
   const refreshCases = useCallback(async (token: string) => {
     try {
       const triageList = await apiFetch<TriageCase[]>(ENDPOINTS.TRIAGE, {}, token);
-      setCases(triageList);
+      if (session.current?.token === token) setCases(triageList);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Failed to load triage cases");
     }
@@ -98,7 +103,7 @@ export default function HomePage() {
           {},
           token
         );
-        setHubMatches(hubList);
+        if (session.current?.token === token) setHubMatches(hubList);
       } catch (err) {
         setStatusMsg(err instanceof Error ? err.message : "Failed to load hub matches");
       }
@@ -107,33 +112,46 @@ export default function HomePage() {
   );
 
   const flushOfflineQueue = useCallback(async () => {
-    if (!auth || !isEffectiveOnline) return;
-    const pending = loadOfflineQueue();
-    if (pending.length === 0) return;
-
-    let synced = 0;
-    for (const item of pending) {
-      try {
-        await apiFetch<TriageCase>(
-          ENDPOINTS.TRIAGE,
-          { method: "POST", body: JSON.stringify(item) },
-          auth.token
-        );
-        setQueue(clearSyncedItem(item.clientEventId));
-        synced++;
-      } catch {
-        break;
+    if (!auth || !isEffectiveOnline || syncing.current) return;
+    syncing.current = true;
+    setBusy(true);
+    try {
+      const pending = loadOfflineQueue(auth.email);
+      setQueue(pending);
+      let synced = 0;
+      let failure = "";
+      for (const record of pending) {
+        if (session.current !== auth || !navigator.onLine) break;
+        try {
+          const body = { ...record };
+          delete body.queuedAt;
+          const saved = await apiFetch<TriageCase>(
+            ENDPOINTS.TRIAGE, { method: "POST", body: JSON.stringify(body) }, auth.token
+          );
+          if (saved.clientEventId !== record.clientEventId || saved.createdByEmail !== auth.email) {
+            throw new Error("The receipt does not match the queued record.");
+          }
+          setQueue(clearSyncedItem(auth.email, record.clientEventId));
+          synced++;
+        } catch (err) {
+          failure = err instanceof ApiError ? err.message : "Sync paused. Your records remain on this device.";
+          if (!(err instanceof ApiError && [400, 409].includes(err.status))) break;
+        }
       }
-    }
-    if (synced > 0) {
-      setStatusMsg(`Synced ${synced} offline triage item(s) idempotently.`);
-      refreshCases(auth.token);
+      if (failure) setStatusMsg(failure);
+      else if (synced) setStatusMsg("Synced " + synced + (synced === 1 ? " case." : " cases."));
+      await refreshCases(auth.token);
+    } catch {
+      setStatusMsg("Unable to read the local queue. Check this browser's storage before retrying.");
+    } finally {
+      syncing.current = false;
+      setBusy(false);
     }
   }, [auth, isEffectiveOnline, refreshCases]);
 
   useEffect(() => {
     setBrowserOnline(typeof navigator !== "undefined" ? navigator.onLine : true);
-    setQueue(loadOfflineQueue());
+
     const onOnline = () => setBrowserOnline(true);
     const onOffline = () => setBrowserOnline(false);
     window.addEventListener("online", onOnline);
@@ -146,8 +164,7 @@ export default function HomePage() {
 
   useEffect(() => {
     if (auth && isEffectiveOnline) {
-      flushOfflineQueue();
-      refreshCases(auth.token);
+      void flushOfflineQueue();
     }
   }, [auth, isEffectiveOnline, flushOfflineQueue, refreshCases]);
 
@@ -166,7 +183,9 @@ export default function HomePage() {
         method: "POST",
         body: JSON.stringify({ email: overrideEmail ?? email, password }),
       });
+      session.current = res;
       setAuth(res);
+      setLegacy(hasUnassignedRecords());
       setStatusMsg(`Signed in as ${res.name} (${res.role})`);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "Login failed");
@@ -175,8 +194,14 @@ export default function HomePage() {
 
   async function handleCreateTriage(e: React.FormEvent) {
     e.preventDefault();
+    if (!auth || busy) return;
+    if (![patientName, symptoms, location, neededItem].every(value => value.trim()) ||
+        !Number.isInteger(quantity) || quantity < 1 || quantity > 2147483647) {
+      setStatusMsg("Complete all fields and enter a positive whole quantity.");
+      return;
+    }
     const payload: TriagePayload = {
-      clientEventId: `evt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      clientEventId: crypto.randomUUID(),
       patientName,
       symptoms,
       severity,
@@ -185,29 +210,30 @@ export default function HomePage() {
       location,
     };
 
-    if (!isEffectiveOnline || !auth) {
-      setQueue(enqueueOfflineTriage(payload));
-      setStatusMsg("Offline mode: saved triage case to local browser queue.");
-      setPatientName("");
-      setSymptoms("");
+    try {
+      setQueue(enqueueOfflineTriage(auth.email, payload));
+    } catch {
+      setStatusMsg("Could not save to this device. The form is still filled in. Check browser storage.");
       return;
     }
+    setPatientName("");
+    setSymptoms("");
+    setStatusMsg("Saved on this device. The case will sync when the connection returns.");
+    if (isEffectiveOnline) await flushOfflineQueue();
+  }
 
-    try {
-      await apiFetch<TriageCase>(
-        ENDPOINTS.TRIAGE,
-        { method: "POST", body: JSON.stringify(payload) },
-        auth.token
-      );
-      setStatusMsg("Triage logged and matched against nearby relief hubs.");
-      setPatientName("");
-      setSymptoms("");
-      refreshCases(auth.token);
-      refreshHubMatches(auth.token, neededItem, location, quantity);
-    } catch {
-      setQueue(enqueueOfflineTriage(payload));
-      setStatusMsg("Backend unreachable: saved locally for automatic retry.");
-    }
+  function signOut() {
+    session.current = null;
+    setAuth(null);
+    setRagResult(null);
+    setHubMatches([]);
+    setQueue([]);
+    setCases([]);
+    setPatientName("");
+    setSymptoms("");
+    setSimulatedOffline(false);
+    setStatusMsg("");
+    setLegacy(false);
   }
 
   async function handleStatusChange(id: number, nextStatus: "DISPATCHED" | "RESOLVED") {
@@ -233,7 +259,7 @@ export default function HomePage() {
         { method: "POST", body: JSON.stringify({ question, topK: 3 }) },
         auth.token
       );
-      setRagResult(res);
+      if (session.current === auth) setRagResult(res);
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : "SOP query failed");
     }
@@ -248,20 +274,20 @@ export default function HomePage() {
           </p>
           <h1 className="font-serif text-3xl font-bold text-zinc-900">PulseGrid</h1>
           <p className="text-sm text-zinc-600">
-            Offline-first crisis triage, cited medical SOP lookup, and relief supply matching.
+            Training workspace. Use fictional case IDs only. Offline records stay in this browser.
           </p>
         </div>
         <div className="flex items-center gap-3">
           <button
             type="button"
-            onClick={() => setSimulatedOffline((v) => !v)}
+            disabled={!auth || busy} onClick={() => setSimulatedOffline((v) => !v)}
             className={`rounded border px-3 py-1.5 text-xs font-semibold ${
               isEffectiveOnline
                 ? "border-teal-700 bg-teal-50 text-teal-800"
                 : "border-amber-700 bg-amber-50 text-amber-900"
             }`}
           >
-            {isEffectiveOnline ? "Online (Click to Test Offline)" : "Offline Mode Active"}
+            {isEffectiveOnline ? "Online · Simulate outage" : "Offline · Reconnect"}
           </button>
           {queue.length > 0 && (
             <span className="rounded bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-900">
@@ -271,7 +297,7 @@ export default function HomePage() {
           {auth && (
             <button
               type="button"
-              onClick={() => setAuth(null)}
+              disabled={busy} onClick={signOut}
               className="rounded border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700"
             >
               Sign Out ({auth.role})
@@ -280,8 +306,21 @@ export default function HomePage() {
         </div>
       </header>
 
+      {legacy && <p role="alert">This device has older, unassigned records. They stay separate until their owner can verify them.</p>}
+      {auth && queue.length > 0 && (
+        <aside className="mt-4 rounded border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <strong>Saved on this device</strong>
+            <button disabled={busy || !isEffectiveOnline} type="button" className="rounded border px-3 py-1 disabled:opacity-50"
+              onClick={() => void flushOfflineQueue()}>{busy ? "Syncing..." : "Retry sync"}</button>
+          </div>
+          {queue.map(record => <p key={record.clientEventId} className="mt-1 break-words">
+            {record.patientName} · {record.quantity} × {record.neededItem} · {record.location}
+          </p>)}
+        </aside>
+      )}
       {statusMsg && (
-        <div className="mt-4 rounded border border-zinc-300 bg-white px-4 py-2.5 text-sm text-zinc-800">
+        <div role="status" className="mt-4 rounded border border-zinc-300 bg-white px-4 py-2.5 text-sm text-zinc-800">
           {statusMsg}
         </div>
       )}
@@ -290,7 +329,7 @@ export default function HomePage() {
         <section className="mx-auto mt-10 max-w-md rounded border border-zinc-300 bg-white p-6">
           <h2 className="font-serif text-xl font-bold">Sign in to PulseGrid</h2>
           <p className="mt-1 text-xs text-zinc-500">
-            Use seeded demo accounts or test offline queue capture below.
+            Choose a demo role. Sign in online before testing offline intake.
           </p>
           <form onSubmit={handleLogin} className="mt-4 space-y-3">
             <input
@@ -343,29 +382,29 @@ export default function HomePage() {
         <div className="mt-6 grid gap-6 lg:grid-cols-3">
           {/* Left: Triage Intake */}
           <section className="rounded border border-zinc-300 bg-white p-5">
-            <h2 className="font-serif text-lg font-bold">Log Triage & Supply Need</h2>
+            <h2 className="font-serif text-lg font-bold">Record a supply request</h2>
             <p className="mt-0.5 text-xs text-zinc-500">
-              Works offline via local browser queue with idempotent sync.
+              Keep this tab open during an outage. Your account syncs the queue on reconnect.
             </p>
-            <form onSubmit={handleCreateTriage} className="mt-4 space-y-3">
+            <fieldset disabled={busy} className="min-w-0 disabled:opacity-60"><form onSubmit={handleCreateTriage} className="mt-4 space-y-3">
               <input
                 value={patientName}
                 onChange={(e) => setPatientName(e.target.value)}
-                placeholder="Patient Name"
+                aria-label="Case ID" maxLength={140} placeholder="Case ID, e.g. Drill 07"
                 className="w-full rounded border border-zinc-300 px-3 py-2 text-sm"
                 required
               />
               <textarea
                 value={symptoms}
                 onChange={(e) => setSymptoms(e.target.value)}
-                placeholder="Symptoms / Vitals (e.g., SpO2 86%, breathless)"
+                aria-label="Field notes" maxLength={1000} placeholder="Field notes for the reviewer"
                 rows={2}
                 className="w-full rounded border border-zinc-300 px-3 py-2 text-sm"
                 required
               />
               <div className="grid grid-cols-2 gap-2">
                 <select
-                  value={severity}
+                  aria-label="Priority" value={severity}
                   onChange={(e) => setSeverity(e.target.value as TriagePayload["severity"])}
                   className="rounded border border-zinc-300 px-2 py-2 text-sm"
                 >
@@ -375,7 +414,7 @@ export default function HomePage() {
                   <option value="CRITICAL">CRITICAL</option>
                 </select>
                 <input
-                  type="number"
+                  type="number" aria-label="Quantity" max={2147483647}
                   min={1}
                   value={quantity}
                   onChange={(e) => setQuantity(Number(e.target.value))}
@@ -386,14 +425,14 @@ export default function HomePage() {
                 <input
                   value={neededItem}
                   onChange={(e) => setNeededItem(e.target.value)}
-                  placeholder="Supply Item"
+                  aria-label="Supply item" maxLength={120} placeholder="Supply item"
                   className="rounded border border-zinc-300 px-3 py-2 text-sm"
                   required
                 />
                 <input
                   value={location}
                   onChange={(e) => setLocation(e.target.value)}
-                  placeholder="City"
+                  aria-label="City" maxLength={160} placeholder="City"
                   className="rounded border border-zinc-300 px-3 py-2 text-sm"
                   required
                 />
@@ -404,13 +443,13 @@ export default function HomePage() {
               >
                 {isEffectiveOnline ? "Submit Triage Case" : "Save to Offline Queue"}
               </button>
-            </form>
+            </form></fieldset>
           </section>
 
           {/* Middle: Active Cases & Hub Match */}
           <section className="space-y-6">
             <div className="rounded border border-zinc-300 bg-white p-5">
-              <h2 className="font-serif text-lg font-bold">Active Triage Queue ({cases.length})</h2>
+              <h2 className="font-serif text-lg font-bold">Submitted cases ({cases.length})</h2>
               <div className="mt-3 max-h-64 space-y-2.5 overflow-y-auto">
                 {cases.map((c) => (
                   <div key={c.id} className="rounded border border-zinc-200 p-3 text-sm">
@@ -424,7 +463,7 @@ export default function HomePage() {
                     <p className="mt-1 text-xs font-medium text-teal-800">
                       Needs: {c.quantity}× {c.neededItem} ({c.location})
                     </p>
-                    {auth.role !== "RESPONDER" && c.status === "PENDING" && (
+                    {isEffectiveOnline && auth.role !== "RESPONDER" && c.status === "PENDING" && (
                       <button
                         type="button"
                         onClick={() => handleStatusChange(c.id, "DISPATCHED")}
@@ -433,7 +472,7 @@ export default function HomePage() {
                         Approve & Dispatch
                       </button>
                     )}
-                    {auth.role !== "RESPONDER" && c.status === "DISPATCHED" && (
+                    {isEffectiveOnline && auth.role !== "RESPONDER" && c.status === "DISPATCHED" && (
                       <button
                         type="button"
                         onClick={() => handleStatusChange(c.id, "RESOLVED")}
@@ -451,9 +490,11 @@ export default function HomePage() {
             </div>
 
             <div className="rounded border border-zinc-300 bg-white p-5">
-              <h2 className="font-serif text-lg font-bold">Nearest Stocked Relief Hubs</h2>
+              <h2 className="font-serif text-lg font-bold">Stock matches</h2>
               <div className="mt-3 space-y-2">
-                {hubMatches.map((h) => (
+                {!isEffectiveOnline && <p className="text-xs">Reconnect to check current stock.</p>}
+                {isEffectiveOnline && !hubMatches.length && <p className="text-xs">No matching stock to display.</p>}
+                {isEffectiveOnline && hubMatches.map((h) => (
                   <div key={h.id} className="flex items-center justify-between rounded border border-zinc-200 p-2.5 text-xs">
                     <div>
                       <p className="font-semibold text-zinc-900">{h.name}</p>
@@ -476,13 +517,13 @@ export default function HomePage() {
 
           {/* Right: Cited SOP RAG Q&A */}
           <section className="rounded border border-zinc-300 bg-white p-5">
-            <h2 className="font-serif text-lg font-bold">Emergency SOP Assistant (RAG)</h2>
+            <h2 className="font-serif text-lg font-bold">Search the handbook</h2>
             <p className="mt-0.5 text-xs text-zinc-500">
-              Grounded answers with chunk citations and structured JSON extraction.
+              Practice documents only. Search results are sample excerpts, never clinical guidance.
             </p>
-            <form onSubmit={handleAskSop} className="mt-4 space-y-2">
+            <fieldset disabled={!isEffectiveOnline}><form onSubmit={handleAskSop} className="mt-4 space-y-2">
               <textarea
-                value={question}
+                aria-label="Search question" value={question}
                 onChange={(e) => setQuestion(e.target.value)}
                 rows={2}
                 className="w-full rounded border border-zinc-300 px-3 py-2 text-sm"
@@ -491,21 +532,15 @@ export default function HomePage() {
                 type="submit"
                 className="w-full rounded bg-zinc-900 py-2 text-sm font-semibold text-white hover:bg-zinc-800"
               >
-                Query SOP Knowledge Base
+                {isEffectiveOnline ? "Search handbook" : "Reconnect to search"}
               </button>
-            </form>
+            </form></fieldset>
 
             {ragResult && (
               <div className="mt-4 space-y-3 text-xs">
                 <div className="rounded bg-zinc-50 p-3">
-                  <p className="font-semibold text-teal-800">Grounded Answer ({ragResult.sourceMode})</p>
+                  <p className="font-semibold text-teal-800">{ragResult.sourceMode === "fastapi-rag" ? "Worker search" : "Local fallback search"}</p>
                   <p className="mt-1 text-zinc-800">{ragResult.answer}</p>
-                </div>
-                <div className="rounded border border-zinc-200 p-3">
-                  <p className="font-semibold text-zinc-900">Structured JSON Triage</p>
-                  <pre className="mt-1 overflow-x-auto font-mono text-[11px] text-zinc-700">
-                    {JSON.stringify(ragResult.structuredTriage, null, 2)}
-                  </pre>
                 </div>
                 {ragResult.citations.length > 0 && (
                   <div className="space-y-1.5">

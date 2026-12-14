@@ -13,6 +13,8 @@ import com.teambaki.pulsegrid.repository.TriageRepository;
 import com.teambaki.pulsegrid.repository.UserRepository;
 import com.teambaki.pulsegrid.service.TriageService;
 import java.util.Optional;
+import com.teambaki.pulsegrid.entity.User;
+import com.teambaki.pulsegrid.entity.Role;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
@@ -36,6 +38,7 @@ class TriageServiceTest {
     void createOrSyncReturnsExistingCaseOnDuplicateClientEventId() {
         TriageCase existing = new TriageCase();
         existing.setClientEventId("evt-offline-101");
+        existing.setCreatedBy(new User("Field", "responder@pulsegrid.org", "unused", Role.RESPONDER));
         existing.setPatientName("Asha Devi");
         existing.setSymptoms("Low SpO2 86%");
         existing.setSeverity(Severity.CRITICAL);
