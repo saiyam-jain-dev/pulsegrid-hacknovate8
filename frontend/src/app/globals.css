@@ -11,3 +11,24 @@ body {
   color: var(--ink);
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
+
+main { font-variant-numeric: tabular-nums; }
+main header { border-bottom: 2px solid var(--teal); }
+main header > div:last-child { flex-wrap: wrap; }
+main section { min-width: 0; overflow-wrap: anywhere; }
+main section.bg-white, main section > .bg-white {
+  align-self: start;
+  border-color: #d4d9d6;
+  border-radius: 8px;
+}
+main h2 { letter-spacing: -.015em; line-height: 1.35; }
+main :is(input, select, textarea) { min-width: 0; max-width: 100%; }
+main :is(input, select, button) { min-height: 38px; }
+main button:enabled { cursor: pointer; }
+main textarea::placeholder, main input::placeholder { color: #626964; }
+@media (max-width: 640px) {
+  main.mx-auto { padding: 20px 16px; }
+  main :is(input, select, textarea) { font-size: 16px; }
+}
+
+:focus-visible { outline: 3px solid #2068bf; outline-offset: 3px; }

@@ -269,12 +269,12 @@ export default function HomePage() {
     <main className="mx-auto max-w-6xl px-6 py-8">
       <header className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-300 pb-5">
         <div>
-          <p className="text-xs font-semibold tracking-wider text-teal-800 uppercase">
+          <p className="text-sm font-medium text-teal-800">
             Hacknovate 8.0 • Team Baki • Open Innovation
           </p>
           <h1 className="font-serif text-3xl font-bold text-zinc-900">PulseGrid</h1>
           <p className="text-sm text-zinc-600">
-            Training workspace. Use fictional case IDs only. Offline records stay in this browser.
+            Use fictional cases for training. Offline requests stay in this browser until they sync.
           </p>
         </div>
         <div className="flex items-center gap-3">
