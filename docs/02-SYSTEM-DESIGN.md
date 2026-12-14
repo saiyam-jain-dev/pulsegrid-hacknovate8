@@ -1,62 +1,54 @@
-# PulseGrid — System Design Document
+# PulseGrid system design
 
-## 1. High-Level Architecture
+## 1. Architecture overview
 
-PulseGrid uses a **modular 3-service architecture** designed to run both in cloud/Docker environments (`PostgreSQL + pgvector`, `Redis`, `Apache Kafka`) and in lightweight single-node edge mode:
+PulseGrid splits responsibilities across three application services and supports both a single-laptop local mode (H2 + deterministic offline RAG) and a Docker Compose deployment (`PostgreSQL 16 + pgvector`, `Redis 7`, and `Apache Kafka 3.9`).
 
 ```text
 +-----------------------------------------------------------------------+
-|  CLIENT LAYER (Next.js 15 / React / Tailwind CSS - Offline-First)     |
-|  - Triage Intake Form + Browser Offline Queue (auto-flush on online)  |
+|  CLIENT LAYER (Next.js 15 / React 19 / Tailwind CSS - Offline-First)  |
+|  - Triage Intake Form + localStorage Offline Queue (auto-flush)       |
 |  - SOP AI Assistant (Cited Q&A + Structured JSON Triage View)         |
 |  - Live Hub Inventory & Supply Matching Dashboard                     |
 +-----------------------------------------------------------------------+
                                    |
-                         HTTPS REST + JWT Bearer
+                         HTTP REST + JWT Bearer
                                    v
 +-----------------------------------------------------------------------+
-|  CORE API LAYER (Java 21 / Spring Boot 3 / Spring Security / JPA)     |
+|  CORE API LAYER (Java 21 / Spring Boot 4.2 / Spring Security / JPA)   |
 |  - AuthController (/api/auth/**)       -> BCrypt + Stateless JWT      |
 |  - TriageController (/api/triage/**)   -> Idempotent Sync + @Valid    |
-|  - HubController (/api/hubs/**)        -> Stock Matching Engine       |
-|  - SopController (/api/sops/**)        -> RAG Orchestrator            |
+|  - HubController (/api/hubs/**)        -> Upsert & Supply Matcher     |
+|  - SopController (/api/sops/**)        -> RAG Orchestrator + Fallback |
 +-----------------------------------------------------------------------+
-        |                           |                          |
-        | JPA / Flyway              | Cache                    | Async Events
-        v                           v                          v
-+--------------------+     +-----------------+     +--------------------+
-| PostgreSQL 16      |     | Redis 7         |     | Apache Kafka       |
-| + pgvector         |     | - Job status    |     | - Topic:           |
-| - users            |     | - Hot SOP query |     |   triage.ingest    |
-| - triage_cases     |     |   cache         |     |   sop.index        |
-| - relief_hubs      |     +-----------------+     +--------------------+
-| - sop_documents    |                                         |
-| - sop_chunks       |                                         v
-+--------------------+                             +--------------------+
-        ^                                          | AI / PDF WORKER    |
-        | Store chunks & embeddings                | (Python FastAPI)   |
-        +------------------------------------------| - PDF text extract |
-                                                   | - Sentence chunker |
-                                                   | - Vector search    |
-                                                   | - JSON extractor   |
-                                                   +--------------------+
+        |                                                |
+        | JPA / Flyway                                   | RestClient HTTP
+        v                                                v
++--------------------+                         +--------------------+
+| H2 (dev) or        |                         | AI / PDF WORKER    |
+| PostgreSQL 16      |                         | (Python FastAPI)   |
+| - users            |                         | - pypdf extraction |
+| - triage_cases     |                         | - Sentence chunker |
+| - relief_hubs      |                         | - 256-dim vectors  |
+| - sop_documents    |                         | - JSON triage view |
++--------------------+                         +--------------------+
 ```
 
----
+Docker Compose (`docker-compose.yml`) also brings up `redis:7-alpine` and `apache/kafka:3.9.0` alongside PostgreSQL, the FastAPI worker, the Java backend, and the Next.js frontend.
 
-## 2. Offline-First Sync & Idempotency Flow
+## 2. Offline-first sync and idempotency
 
-To prevent lost triage entries or duplicate database rows during intermittent connectivity:
+When a responder submits a triage case while offline (or when the API cannot be reached), the browser generates a unique `clientEventId`, saves the payload in `window.localStorage`, and flushes queued entries in order once connectivity returns.
 
 ```mermaid
 sequenceDiagram
     participant U as Responder Browser
     participant Q as Local Offline Queue
     participant API as Spring Boot API
-    participant DB as PostgreSQL
+    participant DB as Database
 
     U->>Q: Submit triage form (offline)
-    Note over Q: Assigns UUID clientEventId
+    Note over Q: Assigns clientEventId
     Q-->>U: Saved locally (Pending Sync)
     U->>Q: Network restored (online event)
     loop For each pending item
@@ -64,81 +56,69 @@ sequenceDiagram
         API->>DB: SELECT by client_event_id
         alt Already exists
             DB-->>API: Existing TriageCase
-            API-->>Q: 200 OK (idempotent=true)
+            API-->>Q: 200 OK (idempotentReplay=true)
         else New event
             API->>DB: INSERT TriageCase (@Transactional)
             DB-->>API: Saved TriageCase
             API-->>Q: 201 Created
         end
-        Q->>Q: Remove synced item from local queue
+        Q->>Q: Remove synced item from localStorage
     end
 ```
 
----
+## 3. Database schema and indexes
 
-## 3. Database Schema & Indexing Design
+Flyway manages the schema in `backend/src/main/resources/db/migration/V1__init_schema.sql`:
 
-Managed via **Flyway** (`backend/src/main/resources/db/migration/V1__init_schema.sql`):
+- `users`: `id` (identity PK), `name`, `email` (unique), `password_hash`, `role` (`RESPONDER`, `REVIEWER`, or `ADMIN`), and `created_at`.
+- `triage_cases`: `id`, `client_event_id` (unique not null, used as the idempotency key), `patient_name`, `symptoms`, `severity` (`LOW`, `MEDIUM`, `HIGH`, or `CRITICAL`), `needed_item`, `quantity`, `location`, `status` (`PENDING`, `DISPATCHED`, or `RESOLVED`), `created_by_id` (FK to `users.id`), and `created_at`. Indexed on `(status, created_at DESC)` via `idx_triage_status_created` and `(severity)` via `idx_triage_severity`.
+- `relief_hubs`: `id`, `name`, `city`, `item_name`, `available_qty`, `distance_km`, `contact_phone`, and `updated_at`. Indexed on `(item_name, city)` via `idx_hub_item_city`.
+- `sop_documents`: `id`, `doc_key` (unique), `title`, `category`, `content`, `chunk_count`, `status`, and `created_at`.
 
-1. **`users`**
-   - `id` (BIGSERIAL PK), `name`, `email` (UNIQUE), `password_hash`, `role` (`RESPONDER | REVIEWER | ADMIN`), `created_at`
-2. **`triage_cases`**
-   - `id` (BIGSERIAL PK), `client_event_id` (UNIQUE NOT NULL — idempotency key), `patient_name`, `symptoms`, `severity` (`LOW | MEDIUM | HIGH | CRITICAL`), `needed_item`, `quantity`, `location`, `status` (`PENDING | DISPATCHED | RESOLVED`), `created_by` (FK -> `users.id`), `created_at`
-   - **Indexes:** `idx_triage_status_created (status, created_at DESC)`, `idx_triage_severity (severity)`
-3. **`relief_hubs`**
-   - `id` (BIGSERIAL PK), `name`, `city`, `item_name`, `available_qty`, `distance_km`, `contact_phone`, `updated_at`
-   - **Indexes:** `idx_hub_item_city (item_name, city)`
-4. **`sop_documents`** & **`sop_chunks`**
-   - `sop_documents`: `id`, `title`, `category`, `status` (`PROCESSING | READY | FAILED`), `uploaded_by`, `created_at`
-   - `sop_chunks`: `id`, `document_id` (FK), `chunk_index`, `content`, `embedding_json` (or `vector(384)` in `pgvector` mode)
+`TriageRepository.findAllFiltered` uses a `LEFT JOIN FETCH t.createdBy` query so listing triage cases does not trigger N+1 user lookups.
 
----
+## 4. RAG and structured triage pipeline
 
-## 4. RAG & Grounded JSON Extraction Pipeline
+Document ingestion (`POST /api/sops` forwarding to FastAPI `/ingest`, or direct PDF upload to `/ingest-pdf`):
+1. `pypdf` extracts page text for PDF uploads; empty or unreadable files return HTTP `400`.
+2. `chunk_text` splits content into sentence-aware chunks up to 450 characters with 1-sentence overlap, breaking unpunctuated long blocks on word boundaries so instructions stay within limits.
+3. `embed_text` normalizes tokens (removing stopwords and mapping medical synonyms such as `spo2`/`hypoxia` to `oxygen` and `diabetic`/`glucose`/`ketoacidosis` to `insulin`) and builds an L2-normalized 256-dimensional vector from signed SHA-256 token hashes and signed MD5 character trigrams.
 
-1. **Ingestion (`POST /api/sops` -> FastAPI `/ingest`):**
-   - Extracts clean text from PDF/text files.
-   - Splits into overlapping sentence-aware chunks (~450 chars, 60-char overlap) so dosage/protocol rules are never sliced mid-sentence.
-   - Computes embeddings (OpenAI/Gemini API when key provided, or deterministic local TF/hash vector fallback for offline edge mode).
-2. **Retrieval & Grounded Answer (`POST /api/sops/query` -> FastAPI `/query`):**
-   - Embeds the user question and ranks chunks via cosine similarity.
-   - Returns top 3 chunks as **explicit citations** (`documentTitle`, `chunkIndex`, `score`, `excerpt`).
-   - Produces **structured JSON triage extraction** (`recommendedSeverity`, `suggestedAction`, `matchedProtocols`, `confidence`).
-   - If similarity score falls below threshold, explicitly returns `"No matching protocol found in uploaded documents"` instead of guessing.
+Querying (`POST /api/sops/query` forwarding to FastAPI `/query`):
+1. Scores each chunk using `0.60 * cosine_similarity + 0.40 * token_overlap` across document title and chunk content.
+2. Keeps up to `top_k` matches at or above `0.16` and formats them as citations (`documentId`, `documentTitle`, `chunkIndex`, `score`, `excerpt`).
+3. Runs `infer_structured_triage`, selecting the sentence inside retrieved excerpts with the highest question overlap so multi-topic chunks do not bleed unrelated supply items into `suggestedSupplyItem` or `recommendedSeverity`.
+4. Returns `"No matching protocol found in uploaded documents."` with `grounded: false`, `recommendedSeverity: "UNKNOWN"`, and `suggestedSupplyItem: "none"` whenever no chunk clears the score threshold.
 
----
+If the FastAPI worker is unreachable, `SopRagService.localGroundedQuery` runs a matching stopword/synonym sentence scorer in Java over the rows stored in `sop_documents` (threshold `0.2`, `sourceMode: "local-edge-fallback"`).
 
-## 5. Hub Supply Matching Algorithm
+## 5. Hub supply matching and upsert
 
-When a triage case needs e.g. `oxygen_cylinders` (`qty = 4`) in `Delhi`:
-1. Filter hubs where `item_name` matches and `available_qty > 0`.
-2. Partition into:
-   - **Full-fill hubs** (`available_qty >= neededQty`) sorted by `distance_km ASC`.
-   - **Partial-fill hubs** (`available_qty < neededQty`) sorted by `available_qty DESC, distance_km ASC`.
-3. Return ranked allocation candidates so responders dispatch from the nearest clinic capable of fulfilling the request immediately.
+`POST /api/hubs` performs an upsert by `(name, city, itemName)` ignoring case, updating `availableQty`, `distanceKm`, `contactPhone`, and `updatedAt` when an inventory record already exists instead of creating duplicate rows.
 
----
+When matching a request via `GET /api/hubs/match` (e.g. `itemName=oxygen_cylinders`, `city=Delhi`, `qty=5`):
+1. Queries stocked hubs (`available_qty > 0`) for that item, scoped to `city` when provided.
+2. Sorts candidates by full-fill capability (`available_qty >= qty`) first, then `distance_km` ascending, then `available_qty` descending to break distance ties.
 
-## 6. REST API Contract
+## 6. REST API summary
 
 | Method | Endpoint | Auth / Role | Purpose |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/auth/register` | Public | Register account (`RESPONDER` default) |
-| `POST` | `/api/auth/login` | Public | Authenticate & issue JWT + role |
-| `GET` | `/api/triage` | Authenticated | Paginated triage list (filter by `status`/`severity`) |
-| `POST` | `/api/triage` | Authenticated | Idempotent create/sync triage record |
-| `PATCH` | `/api/triage/{id}/status` | `REVIEWER`, `ADMIN` | Approve / dispatch / resolve triage case |
-| `GET` | `/api/hubs/match` | Authenticated | Match supply need to nearest stocked hubs |
-| `POST` | `/api/hubs` | `REVIEWER`, `ADMIN` | Add or update hub inventory |
-| `POST` | `/api/sops` | Authenticated | Upload & index emergency SOP text/PDF |
-| `POST` | `/api/sops/query` | Authenticated | Cited RAG Q&A + structured JSON extraction |
-| `GET` | `/api/health` | Public | Health check for backend & AI worker |
+| `POST` | `/api/auth/register` | Public | Register user (`RESPONDER` role) |
+| `POST` | `/api/auth/login` | Public | Authenticate and issue JWT + role |
+| `GET` | `/api/triage` | Authenticated | List triage cases (optional `status` and `severity` filters) |
+| `POST` | `/api/triage` | Authenticated | Idempotent create or replay sync of a triage case |
+| `PATCH` | `/api/triage/{id}/status` | `REVIEWER`, `ADMIN` | Move triage case to `PENDING`, `DISPATCHED`, or `RESOLVED` |
+| `GET` | `/api/hubs` | Authenticated | List all relief hub inventory records |
+| `POST` | `/api/hubs` | `REVIEWER`, `ADMIN` | Create or update hub inventory record |
+| `GET` | `/api/hubs/match` | Authenticated | Rank stocked hubs for an item, optional city, and quantity |
+| `GET` | `/api/sops` | Authenticated | List persisted SOP documents |
+| `POST` | `/api/sops` | Authenticated | Persist and index SOP text |
+| `POST` | `/api/sops/query` | Authenticated | Cited SOP search with structured triage output |
+| `GET` | `/api/health` | Public | Report backend status and AI worker reachability |
 
----
+## 7. Security and runtime profiles
 
-## 7. Security & Profile Strategy
+`JwtAuthFilter` (`OncePerRequestFilter`) validates stateless `HS256` bearer tokens (24-hour default expiry) signed with `JWT_SECRET` from `pulsegrid.jwt.secret`.
 
-- **Stateless JWT (`HS256`):** 24h expiry, verified in `JwtAuthFilter` (`OncePerRequestFilter`). Secret loaded from `JWT_SECRET` env var (never committed).
-- **Local Dev vs. Docker Prod Profiles:**
-  - `dev` (default): Runs out-of-the-box with embedded H2 (PostgreSQL compatibility mode) and local RAG fallback—ideal for rapid local development and automated unit tests.
-  - `docker` / `prod`: Connects to PostgreSQL 16 + `pgvector`, Redis 7, Apache Kafka, and the Python FastAPI container.
+The default Spring profile uses in-memory H2 (`MODE=PostgreSQL`) and `DataSeeder` demo data for local development and tests. Activating `SPRING_PROFILES_ACTIVE=docker` switches the datasource to PostgreSQL 16 via `POSTGRES_HOST`, `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD`.
